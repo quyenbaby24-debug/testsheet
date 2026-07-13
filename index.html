@@ -23,12 +23,11 @@
   .card{background:var(--card);border-radius:14px;padding:18px;box-shadow:0 2px 10px rgba(0,0,0,.08);margin-bottom:16px;}
   .row{display:flex;gap:8px;flex-wrap:wrap;}
   input[type=text]{flex:1;min-width:220px;padding:11px;border:1px solid var(--border);border-radius:8px;font-size:14px;}
+  select{padding:11px;border:1px solid var(--border);border-radius:8px;font-size:14px;}
   button{padding:11px 18px;border:none;border-radius:8px;background:var(--primary);color:#fff;font-weight:600;cursor:pointer;font-size:14px;}
   button:hover{background:var(--primary-dark);}
   button:disabled{opacity:.6;cursor:not-allowed;}
-  .gidField{margin-top:10px;max-width:320px;}
-  .gidField label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:4px;}
-  .hint{font-size:12.5px;color:var(--muted);margin-top:10px;line-height:1.55;}
+  .hint{font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.5;}
   .msg{font-size:13.5px;padding:10px 12px;border-radius:8px;margin-top:12px;}
   .msg.error{background:#fdeaea;color:#a33;}
   .msg.info{background:#eaf4fd;color:#2a5a9a;}
@@ -53,9 +52,8 @@
       <input type="text" id="sheetUrl" placeholder="Dán link Google Sheet vào đây (vd: https://docs.google.com/spreadsheets/d/....../edit)" />
       <button id="loadBtn" onclick="loadSheet()">Xem dữ liệu</button>
     </div>
-    <div class="gidField">
-      <label>Mã "gid" của trang tính (tuỳ chọn — chỉ cần nếu file có nhiều tab và bạn muốn xem tab khác tab đầu tiên)</label>
-      <input type="text" id="gidInput" placeholder="vd: 123456789 (lấy ở cuối link khi bạn bấm vào tab đó trên Google Sheets)" />
+    <div class="row" id="tabRow" style="display:none;margin-top:10px;">
+      <select id="tabSelect" onchange="loadSheet()"></select>
     </div>
     <div class="hint">
       ⚠️ Sheet phải được chia sẻ ở chế độ <b>"Bất kỳ ai có đường liên kết" → Người xem</b> thì công cụ mới đọc được.<br/>
@@ -72,9 +70,11 @@
   </div>
 </div>
 
-<footer>Công cụ đọc dữ liệu thô từ Google Sheets qua API công khai (gviz), nạp bằng JSONP để không bị chặn CORS.</footer>
+<footer>Công cụ đọc dữ liệu thô từ Google Sheets qua API công khai (gviz).</footer>
 
 <script>
+let currentSpreadsheetId = null;
+
 function extractSpreadsheetId(url) {
   const m = url.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
   return m ? m[1] : null;
@@ -91,62 +91,42 @@ function showMsg(text, type) {
     : "";
 }
 
-// Nạp dữ liệu bằng JSONP (chèn thẻ <script>) thay vì fetch(), để KHÔNG bị chặn
-// bởi CORS/same-origin — kể cả khi file HTML này được mở trực tiếp từ trình
-// quản lý file (content://...) hoặc mở dạng file:// thay vì host trên server.
-function fetchGvizJSONP(spreadsheetId, gid) {
-  return new Promise((resolve, reject) => {
-    const callbackName = "gvizCb_" + Date.now() + "_" + Math.floor(Math.random() * 1e6);
-    let settled = false;
-
-    const timeoutId = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error("Hết thời gian chờ tải dữ liệu. Kiểm tra lại kết nối mạng hoặc link sheet."));
-    }, 15000);
-
-    function cleanup() {
-      clearTimeout(timeoutId);
-      delete window[callbackName];
-      if (script.parentNode) script.parentNode.removeChild(script);
-    }
-
-    window[callbackName] = function (data) {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (!data || data.status === "error") {
-        const msg = (data && data.errors && data.errors[0] && data.errors[0].detailed_message)
-          || "Không đọc được sheet. Có thể sheet chưa được chia sẻ công khai, hoặc mã gid không đúng.";
-        reject(new Error(msg));
-        return;
-      }
-      resolve(data.table);
-    };
-
-    const url = "https://docs.google.com/spreadsheets/d/" + spreadsheetId +
-      "/gviz/tq?tqx=out:json;responseHandler=" + callbackName +
-      (gid ? "&gid=" + encodeURIComponent(gid) : "");
-
-    const script = document.createElement("script");
-    script.src = url;
-    script.onerror = function () {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error("Không tải được dữ liệu. Kiểm tra kết nối mạng, hoặc sheet chưa công khai."));
-    };
-    document.body.appendChild(script);
-  });
+async function fetchSheetMeta(spreadsheetId) {
+  // Lấy danh sách tên các trang tính (sheet tabs) thông qua trang chỉnh sửa công khai
+  const res = await fetch(`https://docs.google.com/spreadsheets/d/${spreadsheetId}/htmlview`);
+  if (!res.ok) throw new Error("Không truy cập được sheet (có thể chưa được chia sẻ công khai).");
+  const html = await res.text();
+  const tabs = [];
+  const re = /docs-sheet-tab[^>]*id="sheet-button-([a-zA-Z0-9]+)"[^>]*>[\s\S]*?docs-sheet-tab-caption[^>]*>([^<]*)</g;
+  let mm;
+  while ((mm = re.exec(html)) !== null) {
+    tabs.push({ gid: mm[1], name: mm[2].trim() });
+  }
+  return tabs;
 }
 
-function renderTable(table) {
+async function fetchGvizData(spreadsheetId, gid) {
+  const url = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:json${gid ? "&gid=" + gid : ""}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Không đọc được dữ liệu trang tính này.");
+  const text = await res.text();
+  const jsonStart = text.indexOf("{");
+  const jsonEnd = text.lastIndexOf("}");
+  const jsonStr = text.substring(jsonStart, jsonEnd + 1);
+  const data = JSON.parse(jsonStr);
+  if (data.status === "error") {
+    const msg = (data.errors && data.errors[0] && data.errors[0].detailed_message) || "Lỗi không xác định từ Google Sheets.";
+    throw new Error(msg);
+  }
+  return data.table;
+}
+
+function renderTable(table, sheetName) {
   const cols = table.cols || [];
   const rows = table.rows || [];
 
   document.getElementById("sheetTitle").textContent =
-    `${rows.length} dòng x ${cols.length} cột`;
+    `Trang tính: ${sheetName || ""} — ${rows.length} dòng x ${cols.length} cột`;
 
   let html = "<thead><tr><th class='rownum'>#</th>";
   cols.forEach((c, idx) => {
@@ -183,7 +163,6 @@ function escapeHtml(s) {
 
 async function loadSheet() {
   const urlInput = document.getElementById("sheetUrl").value.trim();
-  const gidField = document.getElementById("gidInput").value.trim();
   const loadBtn = document.getElementById("loadBtn");
   showMsg("", "");
   document.getElementById("resultCard").style.display = "none";
@@ -194,27 +173,57 @@ async function loadSheet() {
     return;
   }
 
-  const gid = gidField || extractGid(urlInput);
-
   loadBtn.disabled = true;
   loadBtn.textContent = "Đang tải...";
 
   try {
-    const table = await fetchGvizJSONP(spreadsheetId, gid);
-    renderTable(table);
+    let selectedGid = document.getElementById("tabSelect").value || extractGid(urlInput);
+    let selectedName = "";
+
+    // Nếu đổi sheet lần đầu (khác spreadsheet trước đó), tải lại danh sách các trang tính
+    if (currentSpreadsheetId !== spreadsheetId) {
+      currentSpreadsheetId = spreadsheetId;
+      try {
+        const tabs = await fetchSheetMeta(spreadsheetId);
+        const tabSelect = document.getElementById("tabSelect");
+        tabSelect.innerHTML = "";
+        if (tabs.length > 0) {
+          tabs.forEach(t => {
+            const opt = document.createElement("option");
+            opt.value = t.gid;
+            opt.textContent = t.name;
+            tabSelect.appendChild(opt);
+          });
+          document.getElementById("tabRow").style.display = "flex";
+          if (extractGid(urlInput)) {
+            tabSelect.value = extractGid(urlInput);
+          }
+          selectedGid = tabSelect.value;
+          selectedName = tabSelect.options[tabSelect.selectedIndex].textContent;
+        }
+      } catch (e) {
+        // Không lấy được danh sách tab (có thể do chặn CORS) — vẫn thử đọc dữ liệu trực tiếp
+        document.getElementById("tabRow").style.display = "none";
+      }
+    } else {
+      const tabSelect = document.getElementById("tabSelect");
+      if (tabSelect.options.length > 0) {
+        selectedName = tabSelect.options[tabSelect.selectedIndex].textContent;
+      }
+    }
+
+    const table = await fetchGvizData(spreadsheetId, selectedGid);
+    renderTable(table, selectedName);
     showMsg("Đã tải xong dữ liệu — bao gồm cả các dòng/cột đang ẩn trên Google Sheets.", "info");
   } catch (err) {
-    showMsg("Lỗi: " + err.message, "error");
+    showMsg("Lỗi: " + err.message + " Hãy chắc chắn sheet đã chia sẻ ở chế độ 'Bất kỳ ai có đường liên kết'.", "error");
   } finally {
     loadBtn.disabled = false;
     loadBtn.textContent = "Xem dữ liệu";
   }
 }
 
-document.getElementById("sheetUrl").addEventListener("keydown", function (e) {
-  if (e.key === "Enter") loadSheet();
-});
-document.getElementById("gidInput").addEventListener("keydown", function (e) {
+document.getElementById("sheetUrl").addEventListener("keydown", function(e) {
   if (e.key === "Enter") loadSheet();
 });
 </script>
