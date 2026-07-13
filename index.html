@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Xem toàn bộ dữ liệu Google Sheet (kể cả ô/cột/dòng ẩn)</title>
+<style>
+  :root{
+    --primary:#2c7a7a;
+    --primary-dark:#1a5a5a;
+    --bg:#f0f5f5;
+    --card:#ffffff;
+    --border:#c5d5d5;
+    --text:#1a2a2a;
+    --muted:#5a7a7a;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;font-family:"Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--text);}
+  header{background:linear-gradient(135deg,#1a5a5a,#3a8a8a);color:#fff;padding:20px;text-align:center;}
+  header h1{margin:0;font-size:18px;}
+  header .sub{font-size:12px;opacity:.9;margin-top:4px;}
+  .container{max-width:1100px;margin:20px auto;padding:0 14px;}
+  .card{background:var(--card);border-radius:14px;padding:18px;box-shadow:0 2px 10px rgba(0,0,0,.08);margin-bottom:16px;}
+  .row{display:flex;gap:8px;flex-wrap:wrap;}
+  input[type=text]{flex:1;min-width:220px;padding:11px;border:1px solid var(--border);border-radius:8px;font-size:14px;}
+  button{padding:11px 18px;border:none;border-radius:8px;background:var(--primary);color:#fff;font-weight:600;cursor:pointer;font-size:14px;}
+  button:hover{background:var(--primary-dark);}
+  button:disabled{opacity:.6;cursor:not-allowed;}
+  .gidField{margin-top:10px;max-width:320px;}
+  .gidField label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:4px;}
+  .hint{font-size:12.5px;color:var(--muted);margin-top:10px;line-height:1.55;}
+  .msg{font-size:13.5px;padding:10px 12px;border-radius:8px;margin-top:12px;}
+  .msg.error{background:#fdeaea;color:#a33;}
+  .msg.info{background:#eaf4fd;color:#2a5a9a;}
+  .table-wrap{overflow:auto;border:1px solid var(--border);border-radius:8px;max-height:70vh;}
+  table{border-collapse:collapse;width:100%;font-size:13px;}
+  th,td{border:1px solid var(--border);padding:6px 9px;text-align:left;white-space:nowrap;}
+  th{background:#e6f0f0;position:sticky;top:0;}
+  tbody tr:nth-child(even){background:#f7fbfb;}
+  .rownum{background:#f0f5f5;font-weight:600;text-align:center;position:sticky;left:0;}
+  footer{text-align:center;color:var(--muted);font-size:11.5px;margin:24px 0;}
+</style>
+</head>
+<body>
+<header>
+  <h1>📄 Xem toàn bộ dữ liệu Google Sheet</h1>
+  <div class="sub">Hiển thị mọi ô, kể cả những dòng / cột đang bị ẩn trên Google Sheets</div>
+</header>
+
+<div class="container">
+  <div class="card">
+    <div class="row">
+      <input type="text" id="sheetUrl" placeholder="Dán link Google Sheet vào đây (vd: https://docs.google.com/spreadsheets/d/....../edit)" />
+      <button id="loadBtn" onclick="loadSheet()">Xem dữ liệu</button>
+    </div>
+    <div class="gidField">
+      <label>Mã "gid" của trang tính (tuỳ chọn — chỉ cần nếu file có nhiều tab và bạn muốn xem tab khác tab đầu tiên)</label>
+      <input type="text" id="gidInput" placeholder="vd: 123456789 (lấy ở cuối link khi bạn bấm vào tab đó trên Google Sheets)" />
+    </div>
+    <div class="hint">
+      ⚠️ Sheet phải được chia sẻ ở chế độ <b>"Bất kỳ ai có đường liên kết" → Người xem</b> thì công cụ mới đọc được.<br/>
+      Lưu ý: việc <b>ẩn dòng/cột/ô</b> trên Google Sheets chỉ là ẩn hiển thị — dữ liệu vẫn còn nguyên trong file, nên công cụ này sẽ hiện lại đầy đủ tất cả. Riêng ô có đặt <b>mật khẩu bảo vệ / hạn chế xem</b> (protected range) hoặc sheet ẩn hoàn toàn (hidden sheet) do chủ sở hữu cấu hình thì vẫn sẽ không đọc được.
+    </div>
+    <div id="msgBox"></div>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none;">
+    <div id="sheetTitle" style="font-weight:700;color:var(--primary);margin-bottom:10px;"></div>
+    <div class="table-wrap">
+      <table id="dataTable"></table>
+    </div>
+  </div>
+</div>
+
+<footer>Công cụ đọc dữ liệu thô từ Google Sheets qua API công khai (gviz), nạp bằng JSONP để không bị chặn CORS.</footer>
+
+<script>
+function extractSpreadsheetId(url) {
+  const m = url.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  return m ? m[1] : null;
+}
+
+function extractGid(url) {
+  const m = url.match(/[#&?]gid=(\d+)/);
+  return m ? m[1] : null;
+}
+
+function showMsg(text, type) {
+  document.getElementById("msgBox").innerHTML = text
+    ? `<div class="msg ${type || 'info'}">${text}</div>`
+    : "";
+}
+
+// Nạp dữ liệu bằng JSONP (chèn thẻ <script>) thay vì fetch(), để KHÔNG bị chặn
+// bởi CORS/same-origin — kể cả khi file HTML này được mở trực tiếp từ trình
+// quản lý file (content://...) hoặc mở dạng file:// thay vì host trên server.
+function fetchGvizJSONP(spreadsheetId, gid) {
+  return new Promise((resolve, reject) => {
+    const callbackName = "gvizCb_" + Date.now() + "_" + Math.floor(Math.random() * 1e6);
+    let settled = false;
+
+    const timeoutId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Hết thời gian chờ tải dữ liệu. Kiểm tra lại kết nối mạng hoặc link sheet."));
+    }, 15000);
+
+    function cleanup() {
+      clearTimeout(timeoutId);
+      delete window[callbackName];
+      if (script.parentNode) script.parentNode.removeChild(script);
+    }
+
+    window[callbackName] = function (data) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!data || data.status === "error") {
+        const msg = (data && data.errors && data.errors[0] && data.errors[0].detailed_message)
+          || "Không đọc được sheet. Có thể sheet chưa được chia sẻ công khai, hoặc mã gid không đúng.";
+        reject(new Error(msg));
+        return;
+      }
+      resolve(data.table);
+    };
+
+    const url = "https://docs.google.com/spreadsheets/d/" + spreadsheetId +
+      "/gviz/tq?tqx=out:json;responseHandler=" + callbackName +
+      (gid ? "&gid=" + encodeURIComponent(gid) : "");
+
+    const script = document.createElement("script");
+    script.src = url;
+    script.onerror = function () {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Không tải được dữ liệu. Kiểm tra kết nối mạng, hoặc sheet chưa công khai."));
+    };
+    document.body.appendChild(script);
+  });
+}
+
+function renderTable(table) {
+  const cols = table.cols || [];
+  const rows = table.rows || [];
+
+  document.getElementById("sheetTitle").textContent =
+    `${rows.length} dòng x ${cols.length} cột`;
+
+  let html = "<thead><tr><th class='rownum'>#</th>";
+  cols.forEach((c, idx) => {
+    const label = c.label && c.label.trim() !== "" ? c.label : `Cột ${String.fromCharCode(65 + idx)}`;
+    html += `<th>${escapeHtml(label)}</th>`;
+  });
+  html += "</tr></thead><tbody>";
+
+  rows.forEach((r, rIdx) => {
+    html += `<tr><td class="rownum">${rIdx + 1}</td>`;
+    cols.forEach((c, cIdx) => {
+      const cell = r.c && r.c[cIdx];
+      let val = "";
+      if (cell) {
+        val = (cell.f !== undefined && cell.f !== null) ? cell.f : (cell.v !== undefined && cell.v !== null ? cell.v : "");
+      }
+      html += `<td>${escapeHtml(String(val))}</td>`;
+    });
+    html += "</tr>";
+  });
+  html += "</tbody>";
+
+  document.getElementById("dataTable").innerHTML = html;
+  document.getElementById("resultCard").style.display = "block";
+}
+
+function escapeHtml(s) {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function loadSheet() {
+  const urlInput = document.getElementById("sheetUrl").value.trim();
+  const gidField = document.getElementById("gidInput").value.trim();
+  const loadBtn = document.getElementById("loadBtn");
+  showMsg("", "");
+  document.getElementById("resultCard").style.display = "none";
+
+  const spreadsheetId = extractSpreadsheetId(urlInput);
+  if (!spreadsheetId) {
+    showMsg("Link không hợp lệ. Vui lòng dán đúng link Google Sheet (dạng .../spreadsheets/d/ID/...).", "error");
+    return;
+  }
+
+  const gid = gidField || extractGid(urlInput);
+
+  loadBtn.disabled = true;
+  loadBtn.textContent = "Đang tải...";
+
+  try {
+    const table = await fetchGvizJSONP(spreadsheetId, gid);
+    renderTable(table);
+    showMsg("Đã tải xong dữ liệu — bao gồm cả các dòng/cột đang ẩn trên Google Sheets.", "info");
+  } catch (err) {
+    showMsg("Lỗi: " + err.message, "error");
+  } finally {
+    loadBtn.disabled = false;
+    loadBtn.textContent = "Xem dữ liệu";
+  }
+}
+
+document.getElementById("sheetUrl").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") loadSheet();
+});
+document.getElementById("gidInput").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") loadSheet();
+});
+</script>
+</body>
+</html>
